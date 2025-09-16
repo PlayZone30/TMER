@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { useToast } from '@/hooks/use-toast';
 
 interface RecordingData {
   videoBlob: Blob | null;
@@ -22,12 +23,14 @@ interface ConversationData {
   };
 }
 
+import { initiateUpload, uploadChunk, finalizeUpload } from '@/utils/api';
+
 export const useSessionRecording = () => {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const destinationNodeRef = useRef<MediaStreamAudioDestinationNode | null>(null);
-  const videoChunksRef = useRef<Blob[]>([]);
   const [isRecording, setIsRecording] = useState(false);
+  const [recordingStartTime, setRecordingStartTime] = useState<number>(0);
   const [conversationData, setConversationData] = useState<ConversationData>({
     questions: [],
     metadata: {
@@ -37,42 +40,133 @@ export const useSessionRecording = () => {
       gender: '',
     },
   });
+  const uploadIdRef = useRef<string | null>(null);
+  const chunkIndexRef = useRef(0);
+  
+  // --- FIX: Add a ref to track all upload promises ---
+  const uploadPromisesRef = useRef<Promise<any>[]>([]);
+  
+  const { toast } = useToast();
+
+  // Audio mixing system for capturing both user and AI audio
+  const initializeAudioMixer = async (userStream: MediaStream) => {
+    try {
+      // Create audio context for mixing
+      const audioContext = new AudioContext({ sampleRate: 48000 });
+      audioContextRef.current = audioContext;
+      
+      // Create destination node for the mixed audio
+      const destinationNode = audioContext.createMediaStreamDestination();
+      destinationNodeRef.current = destinationNode;
+      
+      // Get user's audio track and connect it to the destination
+      const userAudioTrack = userStream.getAudioTracks()[0];
+      if (userAudioTrack) {
+        const userSource = audioContext.createMediaStreamSource(userStream);
+        userSource.connect(destinationNode);
+        console.log('Connected user audio to mixing stream');
+      }
+      
+      // Return the mixed audio track
+      return destinationNode.stream.getAudioTracks()[0];
+    } catch (error) {
+      console.error('Error creating audio mixing stream:', error);
+      throw error;
+    }
+  };
+
+  // Function to add AI audio to the recording stream
+  const addAIAudioToRecording = async (base64Audio: string) => {
+    const audioContext = audioContextRef.current;
+    const destinationNode = destinationNodeRef.current;
+
+    if (!audioContext || !destinationNode) {
+      console.warn('Audio context not ready for AI audio mixing');
+      return;
+    }
+
+    try {
+      // --- START OF FINAL FIX ---
+
+      // 1. Decode base64 and convert raw PCM16 data to Float32 data.
+      // This part is correct from the previous step. The resulting
+      // float32Data is at the AI's original sample rate (24000Hz).
+      const binaryString = window.atob(base64Audio);
+      const bytes = new Uint8Array(binaryString.length);
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      const pcm16Data = new Int16Array(bytes.buffer);
+      const float32Data = new Float32Array(pcm16Data.length);
+      for (let i = 0; i < float32Data.length; i++) {
+        float32Data[i] = pcm16Data[i] / 32768.0;
+      }
+
+      // 2. UPSAMPLE THE AUDIO from 24kHz to 48kHz.
+      // Our AudioContext runs at 48000Hz. We must convert the 24000Hz AI audio
+      // to match it before mixing. We do this by duplicating each sample.
+      const targetSampleRate = audioContext.sampleRate; // This is 48000
+      const originalSampleRate = 24000;
+      const ratio = targetSampleRate / originalSampleRate; // Should be 2
+
+      const upsampledLength = float32Data.length * ratio;
+      const upsampledFloat32Data = new Float32Array(upsampledLength);
+
+      for (let i = 0; i < float32Data.length; i++) {
+        const sample = float32Data[i];
+        // Duplicate the sample 'ratio' times. For 24k->48k, this loop runs twice.
+        for (let j = 0; j < ratio; j++) {
+            upsampledFloat32Data[i * ratio + j] = sample;
+        }
+      }
+      
+      console.log(`Upsampled AI audio from ${float32Data.length} to ${upsampledLength} samples.`);
+
+      // 3. Manually create an AudioBuffer using the upsampled data
+      // and the context's target sample rate.
+      const audioBuffer = audioContext.createBuffer(
+        1, // Number of channels (mono)
+        upsampledFloat32Data.length, // The new, longer length
+        targetSampleRate // The target sample rate (48000Hz)
+      );
+
+      // 4. Copy our new upsampled data into the AudioBuffer
+      audioBuffer.copyToChannel(upsampledFloat32Data, 0);
+      
+      // --- END OF FINAL FIX ---
+
+      // Now, use the correctly created and resampled buffer
+      const source = audioContext.createBufferSource();
+      source.buffer = audioBuffer;
+
+      // Connect the audio source to two destinations:
+      // 1. The destination node, which is part of the recording stream.
+      source.connect(destinationNode);
+
+      // 2. The main context destination, so the user can hear it through speakers.
+      source.connect(audioContext.destination);
+
+      // Start playing
+      source.start();
+
+      console.log('AI audio upsampled and successfully mixed into recording stream.');
+    } catch (error) {
+      console.error('Error processing AI audio for recording:', error);
+    }
+  };
 
   const startRecording = async (stream: MediaStream, language: string, gender: string) => {
     try {
-      // Create audio context and destination node for mixing audio
-      audioContextRef.current = new AudioContext({ sampleRate: 16000 });
-      destinationNodeRef.current = audioContextRef.current.createMediaStreamDestination();
-
-      // Connect user's audio to the destination node if available
-      const userAudioTrack = stream.getAudioTracks()[0];
-      if (userAudioTrack) {
-        const userAudioSource = audioContextRef.current.createMediaStreamSource(stream);
-        userAudioSource.connect(destinationNodeRef.current);
+      if (!stream) {
+        throw new Error("A valid MediaStream must be provided to start recording.");
       }
-
-      // Create a new MediaStream with just the video track
-      // The audio is handled by the server via WebSocket
-      const videoTrack = stream.getVideoTracks()[0];
-      const videoOnlyStream = videoTrack ? new MediaStream([videoTrack]) : null;
       
-      if (videoOnlyStream) {
-        // Create MediaRecorder with video-only stream
-        const mediaRecorder = new MediaRecorder(videoOnlyStream, {
-          mimeType: 'video/webm;codecs=vp8'
-        });
+      // --- FIX: Reset the promises array on each new recording ---
+      uploadPromisesRef.current = [];
 
-        // Handle data available event
-        mediaRecorder.ondataavailable = (event) => {
-          if (event.data.size > 0) {
-            videoChunksRef.current.push(event.data);
-          }
-        };
-
-        // Start recording with 1-second chunks
-        mediaRecorder.start(1000);
-        mediaRecorderRef.current = mediaRecorder;
-      }
+      const { uploadId } = await initiateUpload();
+      uploadIdRef.current = uploadId;
+      chunkIndexRef.current = 0;
 
       // Initialize conversation data
       setConversationData({
@@ -85,33 +179,81 @@ export const useSessionRecording = () => {
         },
       });
 
-      setIsRecording(true);
-    } catch (error) {
-      console.error('Error starting recording:', error);
-      throw error;
-    }
-  };
+      // Initialize the audio mixer and get the mixed audio track
+      const mixedAudioTrack = await initializeAudioMixer(stream);
+      
+      // Get the video track from the original stream
+      const videoTrack = stream.getVideoTracks()[0];
 
-  const addAIAudioToRecording = async (base64Audio: string) => {
-    if (!audioContextRef.current || !destinationNodeRef.current) return;
-
-    try {
-      // Convert base64 to ArrayBuffer
-      const binaryString = window.atob(base64Audio);
-      const bytes = new Uint8Array(binaryString.length);
-      for (let i = 0; i < binaryString.length; i++) {
-        bytes[i] = binaryString.charCodeAt(i);
+      // Create the final stream for the MediaRecorder
+      const finalStream = new MediaStream();
+      
+      if (videoTrack) {
+        finalStream.addTrack(videoTrack);
+        console.log('Video track added to the final recording stream.');
+      } else {
+        console.warn('No video track found in the provided stream.');
       }
 
-      // Create audio buffer from the AI response and play it
-      // The actual recording of this audio is handled by the server
-      const audioBuffer = await audioContextRef.current.decodeAudioData(bytes.buffer);
-      const source = audioContextRef.current.createBufferSource();
-      source.buffer = audioBuffer;
-      source.connect(audioContextRef.current.destination);
-      source.start();
+      if (mixedAudioTrack) {
+        finalStream.addTrack(mixedAudioTrack);
+        console.log('Mixed audio track added to the final recording stream.');
+      } else {
+        throw new Error('Audio mixing failed, no audio track available.');
+      }
+
+      // Create MediaRecorder with the final stream
+      const options = {
+        mimeType: 'video/webm;codecs=vp8,opus',
+        videoBitsPerSecond: 2500000,
+        audioBitsPerSecond: 128000
+      };
+
+      const mediaRecorder = new MediaRecorder(finalStream, options);
+      mediaRecorderRef.current = mediaRecorder;
+
+      // Handle data available event
+      mediaRecorder.ondataavailable = (event) => {
+        if (event.data.size > 0 && uploadIdRef.current) {
+          try {
+            const chunk = event.data;
+            const index = chunkIndexRef.current;
+            console.log(`Recording chunk ${index}: ${chunk.size} bytes`);
+            
+            // --- FIX: Create the upload promise and add it to our tracking array ---
+            const uploadPromise = uploadChunk(uploadIdRef.current, chunk, index);
+            uploadPromisesRef.current.push(uploadPromise);
+
+            // Add a catch to the individual promise to prevent unhandled rejection errors
+            // The final Promise.all will still fail if any chunk fails.
+            uploadPromise.catch(error => {
+                console.error(`Error uploading chunk ${index}:`, error);
+                // Optionally, show a toast for a failed chunk
+            });
+
+            chunkIndexRef.current++;
+          } catch (error) {
+            console.error('Error during data available event:', error);
+          }
+        }
+      };
+
+      // Start recording
+      mediaRecorder.start(10000); // 10 second chunks
+      setIsRecording(true);
+      setRecordingStartTime(Date.now());
+
+      mediaRecorderRef.current = mediaRecorder;
+
+      console.log('Recording started successfully with video and mixed audio.');
+
     } catch (error) {
-      console.error('Error processing AI audio:', error);
+      console.error('Error starting recording:', error);
+      toast({
+        title: "Recording Error",
+        description: `Failed to start recording: ${error.message}`,
+        variant: "destructive",
+      });
     }
   };
 
@@ -129,46 +271,54 @@ export const useSessionRecording = () => {
     }));
   };
 
-  const stopRecording = async (): Promise<RecordingData> => {
-    return new Promise((resolve) => {
-      if (!mediaRecorderRef.current) {
-        resolve({
-          videoBlob: null,
-          conversationData,
-        });
-        return;
-      }
+  const stopRecording = (): Promise<RecordingData> => {
+    return new Promise((resolve, reject) => {
+        const finalizeRecording = async () => {
+            try {
+                if (uploadIdRef.current) {
+                    
+                    // --- FIX: Wait for all pending chunk uploads to complete before finalizing ---
+                    console.log(`Waiting for ${uploadPromisesRef.current.length} chunk uploads to finish...`);
+                    await Promise.all(uploadPromisesRef.current);
+                    console.log("All chunks have been uploaded successfully.");
 
-      mediaRecorderRef.current.onstop = () => {
-        // Create final video blob
-        const videoBlob = videoChunksRef.current.length > 0 
-          ? new Blob(videoChunksRef.current, { type: 'video/webm;codecs=vp8' }) 
-          : null;
+                    const finalConversationData = {
+                        ...conversationData,
+                        metadata: {
+                            ...conversationData.metadata,
+                            endTime: new Date().toISOString(),
+                        },
+                    };
+                    await finalizeUpload(uploadIdRef.current, `session_${uploadIdRef.current}.webm`, finalConversationData);
+                    uploadIdRef.current = null;
+                }
 
-        // Clean up audio context
-        if (audioContextRef.current) {
-          audioContextRef.current.close();
-        }
+                if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+                    await audioContextRef.current.close();
+                    audioContextRef.current = null;
+                }
 
-        // Update conversation data with end time
-        const updatedConversationData = {
-          ...conversationData,
-          metadata: {
-            ...conversationData.metadata,
-            endTime: new Date().toISOString(),
-          },
+                setIsRecording(false);
+                resolve({ videoBlob: null, conversationData });
+            } catch (error) {
+                console.error("Error during recording finalization:", error);
+                toast({
+                    title: "Save Error",
+                    description: "Failed to save the final recording.",
+                    variant: "destructive"
+                });
+                reject(error);
+            }
         };
 
-        setConversationData(updatedConversationData);
-        setIsRecording(false);
-
-        resolve({
-          videoBlob,
-          conversationData: updatedConversationData,
-        });
-      };
-
-      mediaRecorderRef.current.stop();
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+            mediaRecorderRef.current.onstop = finalizeRecording;
+            console.log("Stopping recording...");
+            mediaRecorderRef.current.stop();
+        } else {
+            console.log("No active recording to stop, finalizing directly.");
+            finalizeRecording();
+        }
     });
   };
 
@@ -180,4 +330,4 @@ export const useSessionRecording = () => {
     addAIAudioToRecording,
     conversationData,
   };
-}; 
+};

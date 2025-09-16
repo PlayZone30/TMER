@@ -18,7 +18,6 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useAudioWebSocket } from "@/hooks/use-audio-websocket";
 import { useSessionRecording } from '@/hooks/use-session-recording';
-import { uploadSessionData } from '@/utils/api';
 
 // Mock participants data
 const MOCK_PARTICIPANTS = [
@@ -137,15 +136,7 @@ const Room = () => {
   const handleEndCall = async () => {
     if (isRecording) {
       try {
-        const recordingData = await stopRecording();
-        
-        // Upload session data - without audioBlob but with sessionId
-        await uploadSessionData(
-          recordingData.videoBlob,
-          recordingData.conversationData,
-          sessionId
-        );
-
+        await stopRecording();
         toast({
           title: "Session Saved",
           description: "Your conversation has been successfully recorded and saved.",
@@ -201,52 +192,16 @@ const Room = () => {
   };
   
   // Toggle video
-  const toggleVideo = async () => {
-    if (isVideoOff) {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ 
-          video: { 
-            width: { ideal: 1280 },
-            height: { ideal: 720 }
-          } 
-        });
-        setLocalStream(prevStream => {
-          if (prevStream) {
-            const videoTrack = stream.getVideoTracks()[0];
-            prevStream.addTrack(videoTrack);
-            return prevStream;
-          }
-          return stream;
-        });
-        setHasCameraPermission(true);
-        setIsVideoOff(false);
-        
+  const toggleVideo = () => {
+    if (localStream) {
+      const videoTrack = localStream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.enabled = !videoTrack.enabled;
+        setIsVideoOff(!videoTrack.enabled);
         toast({
-          title: "Camera activated",
-          description: "Others can see you now",
-        });
-      } catch (err) {
-        console.error("Camera permission denied:", err);
-        setHasCameraPermission(false);
-        setIsVideoOff(true);
-        toast({
-          title: "Permission Denied",
-          description: "Please allow camera access to use this feature",
-          variant: "destructive",
+          title: videoTrack.enabled ? "Camera turned on" : "Camera turned off",
         });
       }
-    } else {
-      if (localStream) {
-        localStream.getVideoTracks().forEach(track => {
-          track.stop();
-          track.enabled = false;
-        });
-      }
-      setIsVideoOff(true);
-      toast({
-        title: "Camera turned off",
-        description: "Others can't see you now",
-      });
     }
   };
   
@@ -270,32 +225,30 @@ const Room = () => {
     }
 
     try {
-      // Get user media stream for recording with better video configuration
+      // Get a complete user media stream (audio AND video)
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
-        video: !isVideoOff ? { 
+        video: { 
           width: { ideal: 1280 }, 
           height: { ideal: 720 } 
-        } : false,
+        },
       });
       
-      // Store the stream for VideoFeed component
+      // Store this stream to be used by the video feed
       setLocalStream(stream);
-      
-      // Set permission flags
+      setIsVideoOff(false); // Video is now on
       setHasAudioPermission(true);
-      if (!isVideoOff) {
-        setHasCameraPermission(true);
-      }
+      setHasCameraPermission(true);
 
-      // Start recording the session
+      // Start the recording with the complete stream
+      // The hook will handle separating and mixing the tracks
       await startRecording(stream, selectedLanguage, selectedGender);
       setIsPreJoinScreen(false);
     } catch (error) {
       console.error('Error starting session:', error);
       toast({
-        title: "Error",
-        description: "Failed to start recording session",
+        title: "Permission Error",
+        description: "Failed to access camera and microphone. Please check permissions.",
         variant: "destructive",
       });
     }
@@ -303,15 +256,7 @@ const Room = () => {
 
   const handleEndSession = async () => {
     try {
-      const recordingData = await stopRecording();
-      
-      // Upload the session data - without audioBlob but with sessionId
-      await uploadSessionData(
-        recordingData.videoBlob,
-        recordingData.conversationData,
-        sessionId
-      );
-
+      await stopRecording();
       toast({
         title: "Session Saved",
         description: "Your session has been successfully recorded and saved.",

@@ -5,3 +5,7 @@ numpy
 google-generativeai==0.8.4
 uuid
 google-genai==0.3.0
+pytz
+librosa
+soundfile
+python-dotenv

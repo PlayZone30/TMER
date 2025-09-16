@@ -59,9 +59,7 @@ export const useAudioWebSocket = ({ selectedLanguage, selectedGender, onAIRespon
     ws.onopen = (event) => {
       console.log("websocket open:", event);
       setIsConnected(true);
-      // Generate a unique session ID if server doesn't provide one
-      const generatedSessionId = "session_" + Math.random().toString(36).substring(2, 11);
-      setSessionId(generatedSessionId);
+      // The server will provide the session ID
     };
 
     ws.onmessage = (event) => {
@@ -92,8 +90,7 @@ export const useAudioWebSocket = ({ selectedLanguage, selectedGender, onAIRespon
         generation_config: { response_modalities: ["AUDIO"] },
       },
       language: selectedLanguage,
-      gender: selectedGender,
-      sessionId: sessionId // Include session ID in setup
+      gender: selectedGender
     };
     webSocketRef.current.send(JSON.stringify(setup_client_message));
   };
