@@ -142,7 +142,7 @@ medicalconnect_TIMER/
 
 2. **Start the frontend development server**
    ```bash
-npm run dev
+      npm run dev
    ```
    The frontend will be available at `http://localhost:8080`
 
@@ -286,13 +286,6 @@ DEBUG=true
 ## 📝 License
 
 This project is licensed under the MIT License - see the LICENSE file for details.
-
-## 🆘 Support
-
-For support and questions:
-- Create an issue in the repository
-- Check the API documentation in `API_Documentation.md`
-- Review the code comments for implementation details
 
 ## 🔮 Future Enhancements
 
